@@ -81,11 +81,17 @@ const audit: any[] = [];
 const workOrders = new Map<string, any>();
 const aiCommandWindows = new Map<string, { startedAt: number; count: number }>();
 
-function limitAiCommands(req: any, res: any, next: any) {
-  const key = String(req.ip || req.socket?.remoteAddress || 'unknown');
+const limitAiCommands = makeLimiter('task', 30);
+const limitChat = makeLimiter('chat', 120);
+
+function makeLimiter(name: string, maxRequests: number) {
+  return (req: any, res: any, next: any) => limitRequests(name, maxRequests, req, res, next);
+}
+
+function limitRequests(name: string, maxRequests: number, req: any, res: any, next: any) {
+  const key = `${name}:${String(req.ip || req.socket?.remoteAddress || 'unknown')}`;
   const now = Date.now();
   const windowMs = 60 * 60 * 1000;
-  const maxRequests = 10;
 
   let window = aiCommandWindows.get(key);
 
@@ -95,7 +101,7 @@ function limitAiCommands(req: any, res: any, next: any) {
 
   if (window.count >= maxRequests) {
     return res.status(429).json({
-      error: 'AI task limit reached for this IP. Try again later.'
+      error: 'Hourly AI limit reached. Try again later.'
     });
   }
 
@@ -145,8 +151,8 @@ function logAudit(action: string, actor: string, details: unknown, result = 'rec
   return entry;
 }
 
-async function initDatabase() {
-  if (!pg) return;
+async function initDatabase(): Promise<boolean> {
+  if (!pg) return false;
 
   try {
     await pg.query(`
@@ -184,7 +190,23 @@ async function initDatabase() {
       );
     `);
 
+    await pg.query(`
+      CREATE TABLE IF NOT EXISTS chat_messages (
+        id TEXT PRIMARY KEY,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        order_ids JSONB NOT NULL DEFAULT '[]',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
     dbReady = true;
+
+    const chatRows = await pg.query('SELECT * FROM chat_messages ORDER BY created_at DESC LIMIT 200');
+    chatLog.length = 0;
+    for (const row of chatRows.rows.reverse()) {
+      chatLog.push({ id: row.id, role: row.role, content: row.content, orderIds: row.order_ids || [], at: new Date(row.created_at).toISOString() });
+    }
 
     const { rows } = await pg.query(
       'SELECT * FROM work_orders ORDER BY created_at DESC LIMIT 500'
@@ -210,8 +232,25 @@ async function initDatabase() {
     }
 
     console.log('PostgreSQL connected; tables ready.');
+    return true;
   } catch (e: any) {
     console.error('PostgreSQL unavailable; using in-memory queue:', e.message);
+    return false;
+  }
+}
+
+type ChatMessage = { id: string; role: 'user' | 'assistant'; content: string; orderIds: string[]; at: string };
+const chatLog: ChatMessage[] = [];
+
+async function saveChat(message: ChatMessage) {
+  chatLog.push(message);
+  if (chatLog.length > 500) chatLog.splice(0, chatLog.length - 500);
+  io.emit('chat:message', message);
+  if (pg && dbReady) {
+    await pg.query(
+      'INSERT INTO chat_messages(id, role, content, order_ids, created_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING',
+      [message.id, message.role, message.content, JSON.stringify(message.orderIds), message.at]
+    ).catch(err => console.error('chat persistence failed:', err.message));
   }
 }
 
@@ -331,7 +370,33 @@ const brain = createNexusBrain({
   load: async () => [...workOrders.values()]
 });
 
-app.get('/api/brain/status', (_req, res) => res.json(brain.status()));
+app.get('/api/brain/status', (_req, res) => res.json({ ...brain.status(), database: dbReady ? 'connected' : pg ? 'unavailable' : 'not_configured' }));
+app.get('/api/workforce', (_req, res) => res.json(brain.workforceSummary()));
+
+app.get('/api/chat', (_req, res) => res.json(chatLog.slice(-200)));
+
+let chatBusy = false;
+app.post('/api/chat', limitChat, async (req, res) => {
+  const text = typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 4000) : '';
+  if (!text) return res.status(400).json({ error: 'Type a message first.' });
+  if (chatBusy) return res.status(429).json({ error: 'Nexus is still answering your last message.' });
+  chatBusy = true;
+  const userMessage: ChatMessage = { id: randomUUID(), role: 'user', content: text, orderIds: [], at: new Date().toISOString() };
+  await saveChat(userMessage);
+  try {
+    const history = chatLog.slice(-20).map(m => ({ role: m.role, content: m.content }));
+    const { reply, orders } = await brain.chat(history);
+    const answer: ChatMessage = { id: randomUUID(), role: 'assistant', content: reply, orderIds: orders.map(o => o.id), at: new Date().toISOString() };
+    await saveChat(answer);
+    res.json({ user: userMessage, reply: answer, orders });
+  } catch (error) {
+    const answer: ChatMessage = { id: randomUUID(), role: 'assistant', content: `I couldn't answer that: ${brain.errorMessage(error)}`, orderIds: [], at: new Date().toISOString() };
+    await saveChat(answer);
+    res.status(502).json({ user: userMessage, reply: answer, orders: [] });
+  } finally {
+    chatBusy = false;
+  }
+});
 app.get('/api/brain/tasks', (_req, res) => res.json(brain.listOrders().slice(0, 100)));
 
 app.post('/api/agent/command', limitAiCommands, async (req, res) => {
@@ -348,7 +413,7 @@ app.post('/api/agent/command', limitAiCommands, async (req, res) => {
       title: typeof title === 'string' ? title : objective,
       department,
       priority: ['normal', 'high', 'critical'].includes(priority) ? priority : 'normal',
-      source: ['president', 'simulation', 'website'].includes(source) ? source : 'president'
+      source: ['president', 'simulation', 'website', 'chat'].includes(source) ? source : 'president'
     });
 
     res.status(202).json({
@@ -540,6 +605,7 @@ app.post('/api/website/action', async (req, res) => {
 io.on('connection', socket => {
   socket.emit('website:health', lastHealth);
   socket.emit('brain:status', brain.status());
+  socket.emit('workforce:update', brain.workforceSummary());
   socket.emit('tower:hello', {
     connected: true,
     agentExecution: brain.status().configured,
@@ -563,8 +629,18 @@ app.get('*', (req, res, next) => {
   });
 });
 
-await initDatabase();
+const dbOk = await initDatabase();
 await brain.restore();
+
+if (pg && !dbOk) {
+  // Keep trying in the background so a slow or freshly created database connects without a redeploy.
+  const retry = setInterval(async () => {
+    if (await initDatabase()) {
+      clearInterval(retry);
+      await brain.restore();
+    }
+  }, 20000);
+}
 
 httpServer.listen(PORT, '0.0.0.0', () => {
   console.log(`Nexus Tower API listening on :${PORT}`);
