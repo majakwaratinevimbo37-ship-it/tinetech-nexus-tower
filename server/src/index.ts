@@ -200,6 +200,15 @@ async function initDatabase(): Promise<boolean> {
       );
     `);
 
+    await pg.query(`
+      CREATE TABLE IF NOT EXISTS previews (
+        slug TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        html TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
     dbReady = true;
 
     const chatRows = await pg.query('SELECT * FROM chat_messages ORDER BY created_at DESC LIMIT 200');
@@ -371,6 +380,72 @@ const brain = createNexusBrain({
 });
 
 app.get('/api/brain/status', (_req, res) => res.json({ ...brain.status(), database: dbReady ? 'connected' : pg ? 'unavailable' : 'not_configured' }));
+const previewCache = new Map<string, { slug: string; title: string; html: string; createdAt: string }>();
+const publicBase = () => (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '');
+
+function slugify(title: string) {
+  const base = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'preview';
+  return `${base}-${randomUUID().slice(0, 6)}`;
+}
+
+async function savePreview(title: string, html: string) {
+  const preview = { slug: slugify(title), title, html, createdAt: new Date().toISOString() };
+  previewCache.set(preview.slug, preview);
+  if (pg && dbReady) {
+    await pg.query('INSERT INTO previews(slug, title, html, created_at) VALUES($1,$2,$3,$4)', [preview.slug, title, html, preview.createdAt])
+      .catch(err => console.error('preview persistence failed:', err.message));
+  }
+  return preview;
+}
+
+async function loadPreview(slug: string) {
+  if (previewCache.has(slug)) return previewCache.get(slug)!;
+  if (pg && dbReady) {
+    const { rows } = await pg.query('SELECT * FROM previews WHERE slug = $1', [slug]);
+    if (rows[0]) {
+      const preview = { slug: rows[0].slug, title: rows[0].title, html: rows[0].html, createdAt: new Date(rows[0].created_at).toISOString() };
+      previewCache.set(slug, preview);
+      return preview;
+    }
+  }
+  return null;
+}
+
+function runPreviewBuild(title: string, brief: string) {
+  void (async () => {
+    try {
+      const html = await brain.buildPreview(title, brief);
+      const preview = await savePreview(title, html);
+      const url = `${publicBase()}/p/${preview.slug}`;
+      await saveChat({ id: randomUUID(), role: 'assistant', content: `Your preview for **${title}** is live:\n${url}`, orderIds: [], at: new Date().toISOString() });
+    } catch (error) {
+      await saveChat({ id: randomUUID(), role: 'assistant', content: `I couldn't finish the **${title}** preview: ${brain.errorMessage(error)}`, orderIds: [], at: new Date().toISOString() });
+    }
+  })();
+}
+
+app.get('/api/previews', async (_req, res) => {
+  if (pg && dbReady) {
+    const { rows } = await pg.query('SELECT slug, title, created_at FROM previews ORDER BY created_at DESC LIMIT 100');
+    return res.json(rows.map(r => ({ slug: r.slug, title: r.title, createdAt: new Date(r.created_at).toISOString(), url: `${publicBase()}/p/${r.slug}` })));
+  }
+  res.json([...previewCache.values()].map(p => ({ slug: p.slug, title: p.title, createdAt: p.createdAt, url: `${publicBase()}/p/${p.slug}` })));
+});
+
+app.post('/api/previews', limitChat, async (req, res) => {
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 120) : '';
+  const brief = typeof req.body?.brief === 'string' ? req.body.brief.trim().slice(0, 4000) : '';
+  if (!title || brief.length < 10) return res.status(400).json({ error: 'Give the preview a title and a brief.' });
+  runPreviewBuild(title, brief);
+  res.status(202).json({ building: true });
+});
+
+app.delete('/api/previews/:slug', async (req, res) => {
+  previewCache.delete(req.params.slug);
+  if (pg && dbReady) await pg.query('DELETE FROM previews WHERE slug = $1', [req.params.slug]);
+  res.json({ deleted: true });
+});
+
 app.get('/api/workforce', (_req, res) => res.json(brain.workforceSummary()));
 app.get('/api/brain/models', async (_req, res) => {
   try { res.json(await brain.availableModels()); } catch (e: any) { res.status(500).json({ error: e.message }); }
@@ -393,8 +468,10 @@ app.post('/api/chat', limitChat, async (req, res) => {
   void (async () => {
     try {
       const history = chatLog.slice(-20).map(m => ({ role: m.role, content: m.content }));
-      const { reply, orders } = await brain.chat(history);
-      await saveChat({ id: randomUUID(), role: 'assistant', content: reply, orderIds: orders.map(o => o.id), at: new Date().toISOString() });
+      const { reply, orders, previews } = await brain.chat(history);
+      const note = previews.length ? `\n\n_Building ${previews.map(p => p.title).join(' and ')} now. The link will appear here in a minute or two._` : '';
+      await saveChat({ id: randomUUID(), role: 'assistant', content: reply + note, orderIds: orders.map(o => o.id), at: new Date().toISOString() });
+      for (const preview of previews) runPreviewBuild(preview.title, preview.brief);
     } catch (error) {
       await saveChat({ id: randomUUID(), role: 'assistant', content: `I couldn't answer that: ${brain.errorMessage(error)}`, orderIds: [], at: new Date().toISOString() });
     } finally {
@@ -621,6 +698,15 @@ io.on('connection', socket => {
 
 // Locate client/dist correctly from server/dist/index.js.
 const clientDistPath = path.resolve(__dirname, '../../client/dist');
+
+app.get('/p/:slug', async (req, res) => {
+  const preview = await loadPreview(String(req.params.slug)).catch(() => null);
+  if (!preview) return res.status(404).send('Preview not found');
+  // Sandbox gives previews an isolated origin so they can never read the command center's saved key.
+  res.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox");
+  res.setHeader('X-Robots-Tag', 'noindex');
+  res.type('html').send(preview.html);
+});
 
 app.use(express.static(clientDistPath));
 
