@@ -183,6 +183,13 @@ function errorMessage(error: unknown): string {
   if (error instanceof Error) {
     const message = error.message;
 
+    if (/^No Gemini model answered/.test(message)) {
+      if (/high demand|overloaded|UNAVAILABLE|\b503\b|timed out/i.test(message)) {
+        return 'Google Gemini is overloaded right now and every model Nexus tried was busy. Try again in a few minutes.';
+      }
+      return message.slice(0, 500);
+    }
+
     if (/models\/gemini-[\w.-]+.*no longer available/i.test(message)) {
       return `Gemini model "${MODEL}" is unavailable to this API key. Set GEMINI_MODEL to a currently supported model in your server environment.`;
     }
@@ -241,9 +248,44 @@ export function createNexusBrain(options: BrainOptions) {
   const workforce = buildWorkforce();
   const workerById = new Map(workforce.map(w => [w.id, w]));
 
+  let discovered: string[] | null = null;
+  let discoveredAt = 0;
+  async function availableModels(): Promise<string[]> {
+    if (discovered && Date.now() - discoveredAt < 6 * 60 * 60 * 1000) return discovered;
+    const found: string[] = [];
+    try {
+      const pager: any = await withTimeout(client().models.list() as Promise<any>, 15000, 'Listing Gemini models');
+      for await (const m of pager as AsyncIterable<any>) {
+        const name = String(m?.name || '').replace(/^models\//, '');
+        const actions: string[] = Array.isArray(m?.supportedActions) ? m.supportedActions : [];
+        if (!name.startsWith('gemini')) continue;
+        if (actions.length && !actions.includes('generateContent')) continue;
+        if (/image|tts|audio|live|embed|vision|robotics|computer|native|thinking-exp|learnlm/i.test(name)) continue;
+        found.push(name);
+      }
+    } catch (error) {
+      console.error('Model discovery failed:', error instanceof Error ? error.message : error);
+    }
+    const score = (name: string) => {
+      const version = Number((name.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || 0);
+      const tier = /flash-lite/.test(name) ? 1 : /flash/.test(name) ? 3 : /pro/.test(name) ? 2 : 0;
+      const stable = /preview|exp/.test(name) ? 0 : 1;
+      return tier * 1000 + version * 10 + stable;
+    };
+    found.sort((a, b) => score(b) - score(a));
+    discovered = [...new Set([...found.slice(0, 6), ...MODELS])];
+    discoveredAt = Date.now();
+    console.log('Gemini models to try:', discovered.join(', '));
+    return discovered;
+  }
+
   async function generate(contents: string, config: { temperature: number; maxOutputTokens: number }) {
     let lastError: unknown = null;
-    for (const model of MODELS) {
+    const tried: string[] = [];
+    const ordered = await availableModels();
+    const list = [activeModel, ...ordered.filter(m => m !== activeModel)];
+    for (const model of list) {
+      tried.push(model);
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           const response = await withTimeout(
@@ -262,7 +304,8 @@ export function createNexusBrain(options: BrainOptions) {
         }
       }
     }
-    throw lastError instanceof Error ? lastError : new Error('No Gemini model answered.');
+    const detail = lastError instanceof Error ? lastError.message : String(lastError || 'no answer');
+    throw new Error(`No Gemini model answered (tried ${tried.join(', ')}). Last error: ${detail.slice(0, 300)}`);
   }
 
   function workforceSummary() {
@@ -316,7 +359,7 @@ export function createNexusBrain(options: BrainOptions) {
     return {
       provider: 'Google Gemini API',
       model: activeModel,
-      models: MODELS,
+      models: discovered || MODELS,
       configured: configured(),
       state: !configured()
         ? 'needs_api_key'
@@ -837,6 +880,7 @@ export function createNexusBrain(options: BrainOptions) {
     listOrders,
     emitStatus,
     chat,
+    availableModels,
     workforceSummary,
     errorMessage
   };

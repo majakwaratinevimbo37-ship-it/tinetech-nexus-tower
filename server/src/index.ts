@@ -372,6 +372,9 @@ const brain = createNexusBrain({
 
 app.get('/api/brain/status', (_req, res) => res.json({ ...brain.status(), database: dbReady ? 'connected' : pg ? 'unavailable' : 'not_configured' }));
 app.get('/api/workforce', (_req, res) => res.json(brain.workforceSummary()));
+app.get('/api/brain/models', async (_req, res) => {
+  try { res.json(await brain.availableModels()); } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
 
 app.get('/api/chat', (_req, res) => res.json(chatLog.slice(-200)));
 app.get('/api/chat/state', (_req, res) => res.json({ busy: chatBusy }));
