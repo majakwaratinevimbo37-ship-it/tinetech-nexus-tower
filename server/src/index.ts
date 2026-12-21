@@ -440,6 +440,23 @@ app.post('/api/previews', limitChat, async (req, res) => {
   res.status(202).json({ building: true });
 });
 
+// Called by tinetech.onrender.com when a contact-form inquiry arrives.
+// Builds the preview and waits for it, so the caller gets the link back.
+app.post('/api/inquiry-preview', limitChat, async (req, res) => {
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 120) : '';
+  const brief = typeof req.body?.brief === 'string' ? req.body.brief.trim().slice(0, 4000) : '';
+  if (!title || brief.length < 10) return res.status(400).json({ error: 'Give the preview a title and a brief.' });
+  try {
+    const html = await brain.buildPreview(title, brief);
+    const preview = await savePreview(title, html);
+    const url = `${publicBase()}/p/${preview.slug}`;
+    await saveChat({ id: randomUUID(), role: 'assistant', content: `New inquiry preview for **${title}** is ready:\n${url}`, orderIds: [], at: new Date().toISOString() });
+    res.json({ url, slug: preview.slug });
+  } catch (error) {
+    res.status(502).json({ error: brain.errorMessage(error) });
+  }
+});
+
 app.delete('/api/previews/:slug', async (req, res) => {
   previewCache.delete(req.params.slug);
   if (pg && dbReady) await pg.query('DELETE FROM previews WHERE slug = $1', [req.params.slug]);
