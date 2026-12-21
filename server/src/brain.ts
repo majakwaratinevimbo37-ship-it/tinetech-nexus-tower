@@ -825,7 +825,7 @@ export function createNexusBrain(options: BrainOptions) {
 
   function listOrders() {
     return [...orders.values()].sort(
-      (a, b) => b.createdAt.localeCompare(a.createdAt)
+      (a, b) => String(b.createdAt).localeCompare(String(a.createdAt))
     );
   }
 
