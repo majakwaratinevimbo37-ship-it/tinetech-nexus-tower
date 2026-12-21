@@ -374,6 +374,7 @@ app.get('/api/brain/status', (_req, res) => res.json({ ...brain.status(), databa
 app.get('/api/workforce', (_req, res) => res.json(brain.workforceSummary()));
 
 app.get('/api/chat', (_req, res) => res.json(chatLog.slice(-200)));
+app.get('/api/chat/state', (_req, res) => res.json({ busy: chatBusy }));
 
 let chatBusy = false;
 app.post('/api/chat', limitChat, async (req, res) => {
@@ -383,19 +384,20 @@ app.post('/api/chat', limitChat, async (req, res) => {
   chatBusy = true;
   const userMessage: ChatMessage = { id: randomUUID(), role: 'user', content: text, orderIds: [], at: new Date().toISOString() };
   await saveChat(userMessage);
-  try {
-    const history = chatLog.slice(-20).map(m => ({ role: m.role, content: m.content }));
-    const { reply, orders } = await brain.chat(history);
-    const answer: ChatMessage = { id: randomUUID(), role: 'assistant', content: reply, orderIds: orders.map(o => o.id), at: new Date().toISOString() };
-    await saveChat(answer);
-    res.json({ user: userMessage, reply: answer, orders });
-  } catch (error) {
-    const answer: ChatMessage = { id: randomUUID(), role: 'assistant', content: `I couldn't answer that: ${brain.errorMessage(error)}`, orderIds: [], at: new Date().toISOString() };
-    await saveChat(answer);
-    res.status(502).json({ user: userMessage, reply: answer, orders: [] });
-  } finally {
-    chatBusy = false;
-  }
+  res.status(202).json({ user: userMessage, pending: true });
+
+  // The reply is generated in the background and pushed to the app over Socket.IO (and visible via GET /api/chat).
+  void (async () => {
+    try {
+      const history = chatLog.slice(-20).map(m => ({ role: m.role, content: m.content }));
+      const { reply, orders } = await brain.chat(history);
+      await saveChat({ id: randomUUID(), role: 'assistant', content: reply, orderIds: orders.map(o => o.id), at: new Date().toISOString() });
+    } catch (error) {
+      await saveChat({ id: randomUUID(), role: 'assistant', content: `I couldn't answer that: ${brain.errorMessage(error)}`, orderIds: [], at: new Date().toISOString() });
+    } finally {
+      chatBusy = false;
+    }
+  })();
 });
 app.get('/api/brain/tasks', (_req, res) => res.json(brain.listOrders().slice(0, 100)));
 

@@ -194,6 +194,34 @@ export default function App() {
 
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages.length, thinking]);
 
+  const thinkingRef = useRef(false);
+  thinkingRef.current = thinking;
+
+  useEffect(() => {
+    const last = messages[messages.length - 1];
+    if (thinking && last && last.role === 'assistant') setThinking(false);
+  }, [messages, thinking]);
+
+  useEffect(() => {
+    if (!thinking || !token) return;
+    // Fallback in case the live connection drops: poll for the reply.
+    const timer = setInterval(async () => {
+      try {
+        const chat = await api<ChatMessage[]>('/api/chat', token);
+        setMessages(prev => {
+          const local = prev.filter(m => m.id.startsWith('local-'));
+          const merged = [...chat];
+          for (const m of local) if (!chat.some(c => c.role === 'user' && c.content === m.content)) merged.push(m);
+          return merged;
+        });
+        const list = await api<Order[]>('/api/work-orders', token);
+        setOrders(Object.fromEntries(list.map(o => [o.id, o])));
+      } catch { /* keep waiting */ }
+    }, 5000);
+    const giveUp = setTimeout(() => { if (thinkingRef.current) { setThinking(false); setNotice('Nexus is taking a while. The reply will appear here when it is ready.'); } }, 240000);
+    return () => { clearInterval(timer); clearTimeout(giveUp); };
+  }, [thinking, token]);
+
   async function send(text: string) {
     const message = text.trim();
     if (!message || thinking) return;
@@ -201,17 +229,17 @@ export default function App() {
     const temp: ChatMessage = { id: `local-${Date.now()}`, role: 'user', content: message, orderIds: [], at: new Date().toISOString() };
     setMessages(prev => [...prev, temp]);
     try {
-      const res = await api<{ user: ChatMessage; reply: ChatMessage; orders: Order[] }>('/api/chat', token, { method: 'POST', body: JSON.stringify({ message }) });
+      const res = await api<{ user: ChatMessage }>('/api/chat', token, { method: 'POST', body: JSON.stringify({ message }) });
       setMessages(prev => {
-        const rest = prev.filter(m => m.id !== temp.id && m.id !== res.user.id && m.id !== res.reply.id);
-        return [...rest, res.user, res.reply];
+        const withoutTemp = prev.filter(m => m.id !== temp.id);
+        return withoutTemp.some(m => m.id === res.user.id) ? withoutTemp : [...withoutTemp, res.user];
       });
-      res.orders.forEach(upsert);
     } catch (err) {
+      setThinking(false);
       setNotice(err instanceof Error ? err.message : 'Something went wrong');
       setMessages(prev => prev.filter(m => m.id !== temp.id));
       setDraft(message);
-    } finally { setThinking(false); }
+    }
   }
 
   function onKey(e: KeyboardEvent<HTMLTextAreaElement>) {

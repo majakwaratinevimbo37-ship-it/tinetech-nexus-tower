@@ -47,6 +47,15 @@ const FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || 'gemini-flash-lat
   .split(',').map(m => m.trim()).filter(Boolean);
 const MODELS = [MODEL, ...FALLBACK_MODELS.filter(m => m !== MODEL)];
 
+const CALL_TIMEOUT_MS = Math.max(10000, Number(process.env.GEMINI_TIMEOUT_MS || 45000) || 45000);
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} (timed out after ${Math.round(ms / 1000)}s)`)), ms);
+    promise.then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
+  });
+}
+
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 function isRetryable(message: string) {
@@ -235,9 +244,13 @@ export function createNexusBrain(options: BrainOptions) {
   async function generate(contents: string, config: { temperature: number; maxOutputTokens: number }) {
     let lastError: unknown = null;
     for (const model of MODELS) {
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const response = await client().models.generateContent({ model, contents, config });
+          const response = await withTimeout(
+            client().models.generateContent({ model, contents, config }),
+            CALL_TIMEOUT_MS,
+            `Gemini model ${model} timed out`
+          );
           activeModel = model;
           return response.text || '';
         } catch (error) {
@@ -245,7 +258,7 @@ export function createNexusBrain(options: BrainOptions) {
           const message = error instanceof Error ? error.message : String(error);
           if (isModelMissing(message)) break;
           if (!isRetryable(message)) throw error;
-          await sleep(1500 * 2 ** attempt + Math.floor(Math.random() * 600));
+          await sleep(1200 + Math.floor(Math.random() * 800));
         }
       }
     }
